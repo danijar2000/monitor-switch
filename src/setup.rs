@@ -251,16 +251,29 @@ fn install_programs() -> Result<bool, String> {
         std::fs::copy(&new, &staged).map_err(|error| format!("cannot copy {name}: {error}"))?;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
         // A build straight from cargo lacks the identifier macOS binds the
-        // Bluetooth permission and the embedded Info.plist to.
-        let signed = Command::new("/usr/bin/codesign").arg("-dv").arg(&staged).output();
-        let identified = signed.is_ok_and(|out| String::from_utf8_lossy(&out.stderr).contains(&format!("Identifier={label}\n")));
-        if !identified && !run_quietly("/usr/bin/codesign", &["-s", "-", "-f", "-i", label, staged.to_str().unwrap_or("")]) {
+        // embedded Info.plist to, and the requirement it keeps the Bluetooth
+        // permission by (see `requirement`).
+        let requirement = requirement(label);
+        let signed = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(&staged).output();
+        let ours = signed.is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&requirement));
+        if !ours && !run_quietly("/usr/bin/codesign", &["-s", "-", "-f", "-i", label, "-r", &requirement, staged.to_str().unwrap_or("")]) {
             return Err(format!("cannot sign {name}"));
         }
         std::fs::rename(&staged, &old).map_err(|error| format!("cannot put {name} into {}: {error}", bin.display()))?;
         changed = true;
     }
     Ok(changed)
+}
+
+/// The designated requirement the programs are signed with. macOS keeps a
+/// permission such as Bluetooth for whatever meets the requirement the
+/// program had when it was granted. An ad-hoc signature's own requirement
+/// is the hash of that one build, so every update asked again; naming the
+/// identifier instead lets each new version keep the permission. Any program
+/// of this user could sign itself with the same identifier, but such a
+/// program could already do all the agent can.
+fn requirement(label: &str) -> String {
+    format!("designated => identifier \"{label}\"")
 }
 
 fn xml_escape(text: &str) -> String {

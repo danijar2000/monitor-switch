@@ -38,8 +38,13 @@ jobs:
           done
           # lipo keeps each slice's linker signature, which does not bind the
           # embedded Info.plist; without it macOS silently refuses Bluetooth.
-          codesign -s - -f -i local.monitor-switch "$dir/bin/monitor-switch"
-          codesign -s - -f -i local.monitor-switch-hotkey "$dir/bin/monitor-switch-hotkey"
+          # The requirement names the identifier rather than this build's
+          # hash, so an update keeps the Bluetooth permission (see setup.rs).
+          for id in monitor-switch monitor-switch-hotkey; do
+            codesign -s - -f -i local.$id -r="designated => identifier \"local.$id\"" "$dir/bin/$id"
+          done
+          codesign -d -r- "$dir/bin/monitor-switch" 2>&1 | tee /dev/stderr \
+            | grep -q '^designated => identifier "local.monitor-switch"$'
           codesign -dv "$dir/bin/monitor-switch" 2>&1 | tee /dev/stderr \
             | grep -q '^Identifier=local.monitor-switch$'
           codesign -dv "$dir/bin/monitor-switch" 2>&1 | grep -q '^Info.plist entries='
