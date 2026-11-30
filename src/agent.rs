@@ -80,6 +80,9 @@ const MAX_REQUEST: u64 = 512;
 /// hung and the agent exits with failure, so launchd starts a fresh one.
 const HUNG_AFTER: Duration = Duration::from_secs(400);
 
+/// How often a Mac without the Bluetooth permission checks whether it got it.
+const ACCESS_RECHECK: Duration = Duration::from_secs(5);
+
 /// How long the Mac mini may take over `monitor`: waking the MacBook 5 s,
 /// the monitor leaving 20 s, plus a margin.
 const MONITOR_MOVE: Duration = Duration::from_secs(45);
@@ -111,6 +114,46 @@ static BLUETOOTH_READY: AtomicBool = AtomicBool::new(false);
 /// What a Mac answers while it waits for that permission.
 const NO_BLUETOOTH: &str =
     "error: not ready: it waits for the Bluetooth permission: click Allow for monitor-switch on its screen";
+
+/// What a Mac answers when macOS does not let it use Bluetooth.
+const BLUETOOTH_REFUSED: &str = "error: not ready: Bluetooth is not allowed for monitor-switch on it: \
+     turn it on in System Settings > Privacy & Security > Bluetooth";
+
+/// Set when macOS answered that this program may not use Bluetooth.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Set while the first Bluetooth call waits for the user to answer the
+/// system's question, so the watchdog does not count that as a hang.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+/// The answer while Bluetooth cannot be used.
+fn no_bluetooth() -> &'static str {
+    if REFUSED.load(Ordering::SeqCst) {
+        BLUETOOTH_REFUSED
+    } else {
+        NO_BLUETOOTH
+    }
+}
+
+/// Set when the user cancels the switch in progress, here or on the other
+/// Mac; cleared when the next switch begins. Only the steps towards the new
+/// Mac give up: taking the devices back never does.
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+fn cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
+}
+
+/// The user clicked Cancel in this Mac's panel: stop here, and tell the
+/// other Mac, which may be the one pairing.
+fn cancel_from_panel() {
+    CANCELLED.store(true, Ordering::SeqCst);
+    eprintln!("cancelled in the panel");
+    let peer = PEER.get().cloned().unwrap_or_default();
+    thread::spawn(move || {
+        let _ = peer::call(&peer, "cancel", client::timeout("cancel"));
+    });
+}
 
 /// Claims `BUSY`; false if a hand-changing request is already accepted.
 fn claim_busy() -> bool {
@@ -213,6 +256,7 @@ pub fn run() -> Result<(), StartError> {
     }
 
     tick();
+    hud::set_on_cancel(cancel_from_panel);
     thread::spawn(move || accept_clients(listener, sender));
     thread::spawn(move || crate::server::serve(network, secret));
     let _ = PEER.set(config.peer.clone());
@@ -226,17 +270,46 @@ pub fn run() -> Result<(), StartError> {
     let log = config::dir().join("agent.log");
     let mut rotated = Instant::now();
     let mut watch = MonitorWatch::new();
+    let mut asked = false;
+    let mut access_checked: Option<Instant> = None;
     loop {
         tick();
         if !BLUETOOTH_READY.load(Ordering::SeqCst) {
-            // The first call makes macOS ask for the permission, if it has
-            // to, and returns once the user has answered.
-            bt::with_pool(|| {
-                let _ = bt::Device::with_address(&config.devices[0]);
-                remember_labels(&config);
-            });
-            BLUETOOTH_READY.store(true, Ordering::SeqCst);
-            eprintln!("Bluetooth answers");
+            if !asked {
+                // The first call makes macOS ask for the permission, if it
+                // has to, and returns once the user has answered.
+                ASKING.store(true, Ordering::SeqCst);
+                bt::with_pool(|| {
+                    let _ = bt::Device::with_address(&config.devices[0]);
+                    remember_labels(&config);
+                });
+                ASKING.store(false, Ordering::SeqCst);
+                tick();
+                asked = true;
+            }
+            // The call answers whatever the user chose: ask macOS what that was.
+            if !matches!(access_checked, Some(at) if at.elapsed() < ACCESS_RECHECK) {
+                access_checked = Some(Instant::now());
+                match bt::access() {
+                    bt::Access::Allowed if REFUSED.load(Ordering::SeqCst) => {
+                        // bluetoothd keeps ignoring this process: start afresh.
+                        eprintln!("Bluetooth is allowed now; restarting");
+                        std::process::exit(1);
+                    }
+                    bt::Access::Allowed => {
+                        BLUETOOTH_READY.store(true, Ordering::SeqCst);
+                        eprintln!("Bluetooth answers");
+                    }
+                    refused => {
+                        if !REFUSED.swap(true, Ordering::SeqCst) {
+                            eprintln!(
+                                "Bluetooth is not allowed for this program ({refused:?}): turn it on in \
+                                 System Settings > Privacy & Security > Bluetooth"
+                            );
+                        }
+                    }
+                }
+            }
         }
         if let Ok(request) = receiver.recv_timeout(Duration::from_millis(200)) {
             bt::with_pool(|| serve(&config, request));
@@ -259,6 +332,11 @@ fn watchdog() {
     loop {
         thread::sleep(Duration::from_secs(10));
         let now = EPOCH.get_or_init(Instant::now).elapsed().as_secs();
+        // Waiting for the user to answer the Bluetooth question is no hang;
+        // a restart would only take the question away and ask it again.
+        if ASKING.load(Ordering::SeqCst) {
+            continue;
+        }
         if now.saturating_sub(LOOP_TICK.load(Ordering::SeqCst)) > HUNG_AFTER.as_secs() {
             eprintln!("the main loop has not come round for {} s; exiting so launchd restarts the agent", HUNG_AFTER.as_secs());
             std::process::exit(1);
@@ -344,10 +422,24 @@ fn read_request(stream: UnixStream, sender: &Sender<Request>) {
             let _ = writeln!(reply, "{BUSY_REPLY}");
         }
         "ping" | "handover" | "arrive" if !BLUETOOTH_READY.load(Ordering::SeqCst) => {
-            let _ = writeln!(reply, "{NO_BLUETOOTH}");
+            let _ = writeln!(reply, "{}", no_bluetooth());
         }
         "switch" | "monitor" if !BLUETOOTH_READY.load(Ordering::SeqCst) => {
-            let _ = writeln!(reply, "error: this Mac waits for the Bluetooth permission: click Allow for monitor-switch");
+            let reason = if REFUSED.load(Ordering::SeqCst) {
+                "Bluetooth is not allowed for monitor-switch on this Mac: turn it on in System Settings > Privacy & Security > Bluetooth"
+            } else {
+                "this Mac waits for the Bluetooth permission: click Allow for monitor-switch"
+            };
+            let _ = writeln!(reply, "error: {reason}");
+            hud::failed(&sentence(reason));
+        }
+        // The user cancelled on the other Mac. A Mac with no switch running
+        // has nothing to stop.
+        "cancel" => {
+            if busy && !CANCELLED.swap(true, Ordering::SeqCst) {
+                eprintln!("cancelled on the other Mac");
+            }
+            let _ = writeln!(reply, "ok");
         }
         "ping" => {
             let _ = writeln!(reply, "ok");
@@ -363,6 +455,10 @@ fn read_request(stream: UnixStream, sender: &Sender<Request>) {
                     let _ = writeln!(reply, "ok");
                 }
                 // It was reached; what it waits for is not the network.
+                Err(failure) if BLUETOOTH_REFUSED.ends_with(&failure.reason) => {
+                    let _ = writeln!(reply, "{peer} answers, but Bluetooth is not allowed for monitor-switch there");
+                    let _ = writeln!(reply, "ok");
+                }
                 Err(failure) if NO_BLUETOOTH.ends_with(&failure.reason) => {
                     let _ = writeln!(reply, "{peer} answers, but waits for the Bluetooth permission");
                     let _ = writeln!(reply, "ok");
@@ -528,6 +624,9 @@ fn serve(config: &Config, request: Request) {
     // A hand-changing request claimed BUSY when it was accepted; it is
     // released here once the request has run or been dropped.
     let changes_hands = matches!(command, "switch" | "handover" | "arrive" | "monitor");
+    if changes_hands {
+        CANCELLED.store(false, Ordering::SeqCst);
+    }
     // `arrive` is never dropped: the other Mac has already let go of the
     // devices and waits for this one to take them, so dropping it would
     // leave them on neither Mac (this happens when this Mac was asleep).
@@ -555,6 +654,7 @@ fn serve(config: &Config, request: Request) {
             // The other Mac asked this one, which has nothing: it says so to
             // that Mac, which goes on from there; no panel here.
             Err(error) if error == NOT_HOLDING => {}
+            Err(error) if error == bt::CANCELLED => hud::failed("Cancelled"),
             Err(error) => hud::failed(&readable(config, error)),
         }
     }
@@ -599,6 +699,7 @@ fn holds_devices(config: &Config) -> bool {
 /// This Mac is becoming the active one: show its picture and take the devices.
 fn arrive(config: &Config, out: &mut Output) -> Result<(), String> {
     hud::open(&format!("Switching to {}", mac_name(config.role)));
+    hud::allow_cancel();
     show_devices(&config.devices);
     AWAY.store(false, Ordering::SeqCst);
     PEEK.store(false, Ordering::SeqCst);
@@ -618,7 +719,7 @@ fn arrive(config: &Config, out: &mut Output) -> Result<(), String> {
             _ => out.line("monitor: DDC command failed"),
         }
     }
-    let result = take_devices(&config.devices, out);
+    let result = take_devices(&config.devices, out, true);
     mark_handover();
     // On failure the title stays in progress and turns red with the error.
     if result.is_ok() {
@@ -706,7 +807,10 @@ fn show_arrived(address: &str, index: usize) {
 }
 
 /// Pairs the devices, keyboard first, and always reports which ones arrived.
-fn take_devices(addresses: &[String], out: &mut Output) -> Result<(), String> {
+/// With `cancellable` it stops when the user cancels: a device paired here
+/// halfway is let go again, so the other Mac can take it back.
+fn take_devices(addresses: &[String], out: &mut Output, cancellable: bool) -> Result<(), String> {
+    let cancel = || cancellable && cancelled();
     let started = Instant::now();
     let mut failures = Vec::new();
     let mut took = Vec::new();
@@ -720,17 +824,24 @@ fn take_devices(addresses: &[String], out: &mut Output) -> Result<(), String> {
         };
         if !(device.is_paired() && device.is_usable()) {
             let earliest = FIRST_CONTACT + CONTACT_SPACING * index as u32;
-            while started.elapsed() < earliest {
+            while started.elapsed() < earliest && !cancel() {
                 bt::spin(0.2);
             }
         }
         hud::row(address, "", hud::BUSY, "");
         let mut ask_to_wake = || hud::row(address, "", hud::BUSY, "Not answering. Click it, or switch it off and on");
-        match device.take(TAKE_TIMEOUT, &mut ask_to_wake) {
+        match device.take(TAKE_TIMEOUT, &mut ask_to_wake, &cancel) {
             Ok(()) => {
                 show_arrived(address, DEVICES.get().and_then(|all| all.iter().position(|known| known == address)).unwrap_or(index));
                 out.line(&format!("{} connected", device.address));
                 took.push(device.address);
+            }
+            Err(error) if error == bt::CANCELLED => {
+                if device.is_paired() {
+                    let _ = device.begin_release();
+                }
+                hud::row(address, "", hud::FAIL, "Cancelled");
+                failures.push(error);
             }
             Err(error) => {
                 hud::row(address, "", hud::FAIL, &sentence(&error));
@@ -739,6 +850,9 @@ fn take_devices(addresses: &[String], out: &mut Output) -> Result<(), String> {
         }
     }
     out.line(&format!("{TOOK}{}", took.join(",")));
+    if cancel() {
+        return Err(bt::CANCELLED.into());
+    }
     if failures.is_empty() {
         Ok(())
     } else {
@@ -761,12 +875,16 @@ fn hand_over(config: &Config, out: &mut Output) -> Result<(), String> {
     }
     let other = mac_name(other_role(config.role));
     hud::open(&format!("Switching to {other}"));
+    hud::allow_cancel();
     show_devices(&config.devices);
     // Never let go of the keyboard before the other side is known to answer
     // and not to be switching itself.
     peer::call(&config.peer, "ping", client::timeout("ping")).map_err(|failure| {
         format!("the other Mac is not ready, nothing changed ({})", failure.reason)
     })?;
+    if cancelled() {
+        return Err(bt::CANCELLED.into());
+    }
 
     if let Err(error) = release(&devices, out) {
         // bluetoothd still carries out the unpairing it was asked for. Taking
@@ -777,12 +895,17 @@ fn hand_over(config: &Config, out: &mut Output) -> Result<(), String> {
             bt::spin(0.1);
         }
         out.line("taking the devices back");
-        if let Err(back) = take_devices(&config.devices, out) {
+        if let Err(back) = take_devices(&config.devices, out, false) {
             return Err(format!("{error}; taking back: {back}"));
         }
         return Err(error);
     }
     mark_handover();
+    if cancelled() {
+        out.line("cancelled: taking the devices back");
+        take_devices(&config.devices, out, false)?;
+        return Err(bt::CANCELLED.into());
+    }
 
     // The other Mac pairs the devices while the Mac mini gets the monitor off
     // its input; doing the two one after the other would add seconds.
@@ -837,7 +960,7 @@ fn hand_over(config: &Config, out: &mut Output) -> Result<(), String> {
     }
     if !missing.is_empty() {
         out.line("the other Mac did not take everything, taking the rest back");
-        let back = take_devices(&missing, out);
+        let back = take_devices(&missing, out, false);
         for address in &missing {
             let here = bt::Device::with_address(address)
                 .is_ok_and(|device| device.is_paired() && device.is_usable());
@@ -908,6 +1031,7 @@ fn ask_peer_to_hand_over(config: &Config, out: &mut Output) -> Result<(), String
     // The panel stays up after this request is answered: the other Mac's
     // `arrive` replaces it, or the thread below reports the failure in it.
     hud::open(&format!("Switching to {}", mac_name(config.role)));
+    hud::allow_cancel();
     let call = peer::start(&config.peer, "handover", client::timeout("handover"))
         .map_err(|failure| failure.reason)?;
     thread::spawn(move || {
@@ -915,8 +1039,10 @@ fn ask_peer_to_hand_over(config: &Config, out: &mut Output) -> Result<(), String
             eprintln!("handover on the other Mac failed: {}", failure.reason);
             if failure.stdout.lines().any(|line| line.strip_prefix("error: ") == Some(NOT_HOLDING)) {
                 // Neither Mac holds them: they were left in between. Pair
-                // them here; the user is at this Mac.
-                if let Some(requests) = REQUESTS.get().filter(|_| claim_busy()) {
+                // them here; the user is at this Mac, unless they cancelled.
+                if cancelled() {
+                    hud::failed("Cancelled");
+                } else if let Some(requests) = REQUESTS.get().filter(|_| claim_busy()) {
                     let _ = requests.send(Request {
                         command: "arrive".into(),
                         reply: None,

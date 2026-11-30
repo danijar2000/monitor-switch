@@ -11,13 +11,13 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 /// Commands one Mac may send the other (see `server`).
-pub const PEER_COMMANDS: [&str; 8] =
-    ["ping", "held", "status", "arrive", "handover", "state", "wake", "monitor"];
+pub const PEER_COMMANDS: [&str; 9] =
+    ["ping", "held", "status", "arrive", "handover", "state", "wake", "monitor", "cancel"];
 
 /// How long to wait for the agent's answer to `command`.
 pub fn timeout(command: &str) -> Duration {
     match command {
-        "ping" | "held" | "state" | "wake" | "devices" => Duration::from_secs(5),
+        "ping" | "held" | "state" | "wake" | "devices" | "cancel" => Duration::from_secs(5),
         devices if devices.starts_with("devices=") => Duration::from_secs(5),
         // Its own `state` and the other Mac's.
         "overview" => Duration::from_secs(15),

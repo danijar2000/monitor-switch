@@ -9,10 +9,18 @@
 //! row    <id>  <label>  <busy|ok|fail|warn>  <detail>   add or change a row
 //! error  <text>                                         show what went wrong
 //! close  <seconds>                                      close after that long
+//! cancellable                                           offer a Cancel button
 //! ```
 //!
 //! An empty label keeps the row's label. The row `title` is drawn first, in
 //! bold. The panel also closes when its input ends.
+//!
+//! A panel told `cancellable` has a Cancel button while something is in
+//! progress. A click writes `cancel` to the panel's standard output, which
+//! the agent reads.
+//!
+//! Only one panel is on screen at a time: a new one replaces the last one,
+//! also one that is still showing how the last switch ended.
 
 use std::io::{BufRead, Write};
 use std::process::{Child, Command, Stdio};
@@ -33,6 +41,18 @@ pub const TITLE: &str = "title";
 
 static PANEL: Mutex<Option<Child>> = Mutex::new(None);
 
+/// The last panel after its input was closed: it stays on screen for a few
+/// seconds more. Kept, not reaped, so `open` can take it away first; until
+/// it is waited for, its process id cannot go to another process.
+static CLOSING: Mutex<Option<Child>> = Mutex::new(None);
+
+/// What the agent does when the user clicks Cancel.
+static ON_CANCEL: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_on_cancel(action: fn()) {
+    let _ = ON_CANCEL.set(action);
+}
+
 /// Set when the switch goes on after the request that started it has been
 /// answered, so `done` must leave the panel open.
 static KEEP: AtomicBool = AtomicBool::new(false);
@@ -44,6 +64,40 @@ fn panel() -> std::sync::MutexGuard<'static, Option<Child>> {
 fn reap(mut child: Child) {
     thread::spawn(move || {
         let _ = child.wait();
+    });
+}
+
+fn closing() -> std::sync::MutexGuard<'static, Option<Child>> {
+    CLOSING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Takes the closing panel off the screen, if it is still there.
+fn remove_closing() {
+    if let Some(mut old) = closing().take() {
+        if !matches!(old.try_wait(), Ok(Some(_))) {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+    }
+}
+
+/// Reads what the panel reports: `cancel` when the user clicks Cancel.
+fn listen(child: &mut Child) {
+    let Some(output) = child.stdout.take() else {
+        return;
+    };
+    thread::spawn(move || {
+        for line in std::io::BufReader::new(output).lines() {
+            match line.as_deref() {
+                Ok("cancel") => {
+                    if let Some(action) = ON_CANCEL.get() {
+                        action();
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
     });
 }
 
@@ -74,16 +128,20 @@ pub fn open(title: &str) {
         let _ = old.kill();
         reap(old);
     }
+    remove_closing();
     let Ok(program) = std::env::current_exe() else {
         return;
     };
     *panel = Command::new(program)
         .arg("hud")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok();
+    if let Some(child) = panel.as_mut() {
+        listen(child);
+    }
     drop(panel);
     row(TITLE, title, BUSY, "");
 }
@@ -95,10 +153,17 @@ pub fn row(id: &str, label: &str, state: &str, detail: &str) {
 
 fn close(seconds: f64) {
     send(&format!("close\t{seconds}"));
-    if let Some(child) = panel().take() {
+    if let Some(mut child) = panel().take() {
         // Dropping the input lets the panel end on its own after `seconds`.
-        reap(child);
+        drop(child.stdin.take());
+        remove_closing();
+        *closing() = Some(child);
     }
+}
+
+/// The step shown can be cancelled: the panel offers a Cancel button.
+pub fn allow_cancel() {
+    send("cancellable");
 }
 
 /// The switch goes on after this request: `done` leaves the panel open.
@@ -127,9 +192,10 @@ pub fn failed(reason: &str) {
 // ---- the panel process -----------------------------------------------------
 
 use crate::appkit::{
-    class, color, dispatch_after_f, dispatch_async_f, dispatch_time, main_queue, nsstring, rect_of, Id, Rect, NIL,
+    class, class_addMethod, color, dispatch_after_f, dispatch_async_f, dispatch_time, main_queue, nsstring,
+    objc_allocateClassPair, objc_registerClassPair, rect_of, sel, Id, Rect, Sel, NIL,
 };
-use std::ffi::c_void;
+use std::ffi::{c_void, CString};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -174,7 +240,21 @@ struct Ui {
     started: Instant,
     /// One `(panel, stack)` per screen; touched on the main thread only.
     panels: Vec<(usize, usize)>,
+    /// The agent can stop what the panel shows.
+    cancellable: bool,
+    /// The user clicked Cancel; the agent is winding the switch down.
+    cancelling: bool,
 }
+
+impl Ui {
+    /// Cancel is offered while something is still in progress.
+    fn offers_cancel(&self) -> bool {
+        self.cancellable && !self.cancelling && self.error.is_empty() && self.close_at.is_none() && self.rows.iter().any(|row| row.state == BUSY)
+    }
+}
+
+/// Set by the Cancel button; taken in by the next redraw.
+static CANCEL_CLICKED: AtomicBool = AtomicBool::new(false);
 
 static UI: Mutex<Option<Ui>> = Mutex::new(None);
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -187,6 +267,8 @@ pub fn run() {
         close_at: None,
         started: Instant::now(),
         panels: Vec::new(),
+        cancellable: false,
+        cancelling: false,
     });
     thread::spawn(|| {
         for line in std::io::stdin().lock().lines() {
@@ -217,6 +299,14 @@ fn apply_lines() {
     let lines: Vec<String> = std::mem::take(&mut *LINES.lock().unwrap());
     let mut guard = UI.lock().unwrap();
     let Some(ui) = guard.as_mut() else { return };
+    if CANCEL_CLICKED.swap(false, Ordering::SeqCst) && ui.offers_cancel() {
+        ui.cancelling = true;
+        let mut output = std::io::stdout().lock();
+        let _ = writeln!(output, "cancel").and_then(|()| output.flush());
+        if let Some(title) = ui.rows.iter_mut().find(|row| row.id == TITLE) {
+            title.detail = "Cancelling…".into();
+        }
+    }
     for line in lines {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
@@ -254,6 +344,7 @@ fn apply_lines() {
                 let seconds = seconds.parse::<f64>().unwrap_or(2.5).clamp(0.0, 60.0);
                 ui.close_at = Some(Instant::now() + Duration::from_secs_f64(seconds));
             }
+            ["cancellable"] => ui.cancellable = true,
             ["eof"] => {
                 ui.close_at.get_or_insert(Instant::now() + Duration::from_millis(300));
             }
@@ -378,8 +469,67 @@ fn row_view(row: &Row) -> Id {
     line
 }
 
-/// One rounded, translucent panel that floats over everything and takes no
-/// clicks. Returns `(panel, stack)`.
+/// The Cancel button's action. The click only sets a flag: the redraw it
+/// asks for removes the button, which must not happen while it is still
+/// sending its action.
+extern "C" fn cancel_clicked(_this: Id, _cmd: Sel, _sender: Id) {
+    CANCEL_CLICKED.store(true, Ordering::SeqCst);
+    unsafe { dispatch_async_f(main_queue(), NIL, apply) };
+}
+
+/// The object the Cancel button sends its action to.
+fn cancel_target() -> Id {
+    static TARGET: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+    let existing = TARGET.load(Ordering::SeqCst);
+    if !existing.is_null() {
+        return existing;
+    }
+    let name = CString::new("MonitorSwitchPanelHandler").unwrap();
+    let types = CString::new("v@:@").unwrap();
+    let target = unsafe {
+        let new_class = objc_allocateClassPair(class("NSObject"), name.as_ptr(), 0);
+        class_addMethod(new_class, sel("cancelSwitch:"), cancel_clicked as *const c_void, types.as_ptr());
+        objc_registerClassPair(new_class);
+        msg!(Id, msg!(Id, new_class, "alloc"), "init")
+    };
+    TARGET.store(target, Ordering::SeqCst);
+    target
+}
+
+/// A button that reacts to the first click: the panel never becomes the
+/// active window, so an ordinary button would take that click as a mere
+/// request to activate it.
+fn button_class() -> Id {
+    let existing = class("MonitorSwitchPanelButton");
+    if !existing.is_null() {
+        return existing;
+    }
+    extern "C" fn accepts_first_mouse(_this: Id, _cmd: Sel, _event: Id) -> bool {
+        true
+    }
+    let name = CString::new("MonitorSwitchPanelButton").unwrap();
+    let types = CString::new("c@:@").unwrap();
+    unsafe {
+        let new_class = objc_allocateClassPair(class("NSButton"), name.as_ptr(), 0);
+        class_addMethod(new_class, sel("acceptsFirstMouse:"), accepts_first_mouse as *const c_void, types.as_ptr());
+        objc_registerClassPair(new_class);
+        new_class
+    }
+}
+
+fn cancel_button() -> Id {
+    msg!(
+        Id,
+        button_class(),
+        "buttonWithTitle:target:action:",
+        nsstring("Cancel") => Id,
+        cancel_target() => Id,
+        sel("cancelSwitch:") => Sel
+    )
+}
+
+/// One rounded, translucent panel that floats over everything. It takes
+/// clicks only while it shows the Cancel button. Returns `(panel, stack)`.
 fn new_panel() -> (Id, Id) {
     let frame = Rect { x: 0.0, y: 0.0, width: WIDTH, height: 60.0 };
     // Borderless (0) and non-activating (1 << 7); buffered backing (2).
@@ -452,6 +602,11 @@ fn draw(ui: &mut Ui) {
             msg!((), text, "setPreferredMaxLayoutWidth:", WIDTH - 32.0 => f64);
             msg!((), rows, "addArrangedSubview:", text => Id);
         }
+        let cancel = ui.offers_cancel();
+        if cancel {
+            msg!((), rows, "addArrangedSubview:", cancel_button() => Id);
+        }
+        msg!((), panel, "setIgnoresMouseEvents:", !cancel => bool);
         let fitting = msg!(Size, rows, "fittingSize");
         let height = fitting.height.max(44.0);
         let screen = msg!(Id, screens, "objectAtIndex:", index => usize);

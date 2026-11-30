@@ -34,6 +34,9 @@ extern "C" {}
 #[link(name = "IOBluetooth", kind = "framework")]
 extern "C" {}
 
+#[link(name = "CoreBluetooth", kind = "framework")]
+extern "C" {}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopDefaultMode: *const c_void;
@@ -110,6 +113,37 @@ pub fn with_pool<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Whether macOS lets this program use Bluetooth. Without the permission
+/// IOBluetooth still answers, but bluetoothd ignores the program: a pairing
+/// "starts" and then nothing answers it. A new build of the program needs
+/// the permission again, since macOS knows an unsigned program by its hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Allowed,
+    /// Not asked yet, or the question was dismissed.
+    NotAnswered,
+    Denied,
+}
+
+pub fn access() -> Access {
+    unsafe {
+        let manager = class("CBManager");
+        // Before macOS 10.15 there is no per-program permission.
+        if manager.is_null() || !msg!(bool, manager, "respondsToSelector:", sel("authorization") => Sel) {
+            return Access::Allowed;
+        }
+        // CBManagerAuthorization: not determined, restricted, denied, allowed always.
+        match msg!(isize, manager, "authorization") {
+            3 => Access::Allowed,
+            0 => Access::NotAnswered,
+            _ => Access::Denied,
+        }
+    }
+}
+
+/// The error of a step given up because the user cancelled the switch.
+pub const CANCELLED: &str = "cancelled";
+
 /// "AA:BB:CC:DD:EE:02", "aa-bb-cc-dd-ee-02" or "AABBCCDDEE02" -> "aa-bb-cc-dd-ee-02"
 pub fn normalize(address: &str) -> Option<String> {
     let hex: String = address.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -171,7 +205,7 @@ impl Device {
     }
 
     /// One pairing attempt; returns the IOReturn the pairing finished with.
-    fn pair_once(&self, timeout: f64) -> i32 {
+    fn pair_once(&self, timeout: f64, cancel: &dyn Fn() -> bool) -> i32 {
         PAIR_RESULT.store(PAIR_PENDING, Ordering::SeqCst);
         unsafe {
             let pair = msg!(Id, class("IOBluetoothDevicePair"), "pairWithDevice:", self.object => Id);
@@ -183,7 +217,11 @@ impl Device {
             let _ = msg!(Id, pair, "setDelegate:", delegate => Id);
             let started = msg!(i32, pair, "start");
             if started == 0 {
-                spin(timeout);
+                // The callback stops the run loop when the pairing ends.
+                let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+                while PAIR_RESULT.load(Ordering::SeqCst) == PAIR_PENDING && Instant::now() < deadline && !cancel() {
+                    spin(deadline.saturating_duration_since(Instant::now()).as_secs_f64().min(0.25));
+                }
             }
             // The pair object does not own its delegate: detach it first, so
             // a late callback cannot reach a freed object, then free it.
@@ -224,7 +262,7 @@ impl Device {
     /// before pairing, and says whether this device answered. The search
     /// also refreshes what this Mac knows about reaching the device, which a
     /// pairing that went unanswered may have been missing.
-    fn seen_nearby(&self, seconds: f64) -> bool {
+    fn seen_nearby(&self, seconds: f64, cancel: &dyn Fn() -> bool) -> bool {
         unsafe {
             let inquiry = msg!(
                 Id,
@@ -240,7 +278,10 @@ impl Device {
             if msg!(i32, inquiry, "start") != 0 {
                 return false;
             }
-            spin(seconds + 0.5);
+            let deadline = Instant::now() + Duration::from_secs_f64(seconds + 0.5);
+            while Instant::now() < deadline && !cancel() {
+                spin(0.25);
+            }
             let _ = msg!(i32, inquiry, "stop");
             let found = msg!(Id, inquiry, "foundDevices");
             if found.is_null() {
@@ -262,13 +303,13 @@ impl Device {
     }
 
     /// Waits until the device is usable; false if `seconds` pass first.
-    fn wait_usable(&self, seconds: f64) -> bool {
+    fn wait_usable(&self, seconds: f64, cancel: &dyn Fn() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs_f64(seconds);
         loop {
             if self.is_usable() {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || cancel() {
                 return false;
             }
             spin(0.25);
@@ -285,7 +326,9 @@ impl Device {
     /// so a mouse woken halfway is caught at once, and `on_no_answer` is
     /// called once, after the first attempt that got no answer, so the user
     /// can be asked to move it.
-    pub fn take(&self, timeout: Duration, on_no_answer: &mut dyn FnMut()) -> Result<(), String> {
+    ///
+    /// Gives up with `CANCELLED` as soon as `cancel` says so.
+    pub fn take(&self, timeout: Duration, on_no_answer: &mut dyn FnMut(), cancel: &dyn Fn() -> bool) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         let left = || deadline.saturating_duration_since(Instant::now()).as_secs_f64();
         let mut last_error = String::from("no time to try");
@@ -294,8 +337,11 @@ impl Device {
             if self.is_paired() && self.is_usable() {
                 return Ok(());
             }
+            if cancel() {
+                return Err(CANCELLED.into());
+            }
             if !self.is_paired() {
-                let result = self.pair_once(left().min(PAIR_ATTEMPT));
+                let result = self.pair_once(left().min(PAIR_ATTEMPT), cancel);
                 if result != 0 {
                     last_error = format!("pairing failed ({})", io_return(result));
                     if result == PAIR_PENDING {
@@ -303,8 +349,8 @@ impl Device {
                             asked = true;
                             on_no_answer();
                         }
-                        if left() > SEARCH + 1.0 {
-                            let seen = self.seen_nearby(SEARCH);
+                        if left() > SEARCH + 1.0 && !cancel() {
+                            let seen = self.seen_nearby(SEARCH, cancel);
                             eprintln!(
                                 "{}: no answer to pairing; a search nearby {} it",
                                 self.address,
@@ -312,17 +358,20 @@ impl Device {
                             );
                         }
                     }
-                } else if self.wait_usable(left().min(8.0)) {
+                } else if self.wait_usable(left().min(8.0), cancel) {
                     // bluetoothd finished the connection it began with the pairing.
                     return Ok(());
                 }
             }
-            if self.is_paired() && left() > 0.0 {
+            if self.is_paired() && left() > 0.0 && !cancel() {
                 let mut result = 0;
                 for _ in 0..3 {
                     result = self.connect();
-                    if self.wait_usable(left().min(4.0)) {
+                    if self.wait_usable(left().min(4.0), cancel) {
                         return Ok(());
+                    }
+                    if cancel() {
+                        return Err(CANCELLED.into());
                     }
                 }
                 last_error = format!(
