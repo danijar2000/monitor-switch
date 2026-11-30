@@ -115,20 +115,24 @@ fn confirmation(secret: &[u8], role: Role, devices: &str) -> String {
     to_hex(&hmac_sha256(secret, format!("ok\n{}\n{devices}", role_name(role)).as_bytes()))
 }
 
-/// A helper process that is stopped when dropped.
+/// A `dns-sd` that ends with this process. It runs under a shell that waits
+/// for its input to close and then stops it: the input closes when the
+/// helper is dropped, and also when `setup` is killed or its terminal goes
+/// away, which would otherwise leave `dns-sd` advertising for good.
 struct Helper(Child);
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        drop(self.0.stdin.take());
         let _ = self.0.wait();
     }
 }
 
 fn dns_sd(args: &[&str]) -> Result<Helper, String> {
-    Command::new("/usr/bin/dns-sd")
+    Command::new("/bin/sh")
+        .args(["-c", "/usr/bin/dns-sd \"$@\" & trap 'kill $!' EXIT; read -r _", "sh"])
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
