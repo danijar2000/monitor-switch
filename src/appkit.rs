@@ -1,5 +1,5 @@
-//! The few AppKit and libdispatch pieces shared by the panel (`hud`) and the
-//! menu bar icon (`menu`), called through the Objective-C runtime directly.
+//! The few AppKit and libdispatch pieces the panel (`hud`) needs, called
+//! through the Objective-C runtime directly.
 
 use std::ffi::{c_char, c_void, CString};
 
@@ -93,19 +93,4 @@ pub fn main_queue() -> *const c_void {
     unsafe {
         std::ptr::addr_of!(_dispatch_main_q)
     }
-}
-
-/// An SF Symbol as a template image, which the menu bar tints itself.
-pub fn symbol(name: &str) -> Id {
-    let image = msg!(
-        Id,
-        class("NSImage"),
-        "imageWithSystemSymbolName:accessibilityDescription:",
-        nsstring(name) => Id,
-        NIL => Id
-    );
-    if !image.is_null() {
-        msg!((), image, "setTemplate:", true => bool);
-    }
-    image
 }

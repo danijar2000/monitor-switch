@@ -16,7 +16,6 @@ mod hotkey_spec;
 mod iokit;
 #[path = "shared/logfile.rs"]
 mod logfile;
-mod menu;
 mod pairing;
 mod peer;
 mod server;
@@ -39,7 +38,7 @@ monitor-switch — share one monitor, keyboard and mouse between two Macs
 
 Internal: ping, held, state, wake, arrive, handover (one Mac's agent to the
 other's, over HTTP on port 47811, signed with ~/.monitor-switch/peer_secret);
-hud and menu (the panel and the menu bar icon, started by the agent). The
+hud (the panel, started by the agent for the length of a switch). The
 hotkeys are bound by monitor-switch-hotkey: Control+Enter switches,
 Control+Shift+Enter moves only the monitor.
 ";
@@ -52,11 +51,6 @@ fn main() -> ExitCode {
         // The progress panel; the agent starts it for the length of a switch.
         ["hud"] => {
             hud::run();
-            return ExitCode::SUCCESS;
-        }
-        // The menu bar icon; the agent keeps it running.
-        ["menu"] => {
-            menu::run();
             return ExitCode::SUCCESS;
         }
         ["setup", rest @ ..] => setup::run(rest),

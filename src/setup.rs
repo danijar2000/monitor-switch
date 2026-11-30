@@ -367,7 +367,7 @@ fn check_reach() {
 
 fn finish_install(new_programs: bool) -> Result<(), String> {
     start_programs()?;
-    println!("  Started: the agent, the menu bar icon and the hotkeys.");
+    println!("  Started: the agent and the hotkeys.");
     check_reach();
     println!();
     if new_programs {

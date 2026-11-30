@@ -173,7 +173,7 @@ fn tick() {
 /// thread.
 static DEVICES: OnceLock<Vec<String>> = OnceLock::new();
 
-/// What the menu calls each device, in the order of `DEVICES`. The names
+/// What the panel and `overview` call each device, in the order of `DEVICES`. The names
 /// come from IOBluetooth, which only the main thread may ask, and which
 /// stops to ask the user for permission the first time: so only from the
 /// main loop, never before the agent answers its clients. Until then a
@@ -264,7 +264,6 @@ pub fn run() -> Result<(), StartError> {
     if config.role == Role::MacBook {
         keep_awake();
     }
-    thread::spawn(run_menu);
     eprintln!("agent started");
 
     let log = config::dir().join("agent.log");
@@ -484,7 +483,7 @@ fn read_request(stream: UnixStream, sender: &Sender<Request>) {
             wake_display();
             let _ = writeln!(reply, "ok");
         }
-        // What this Mac holds, for the menu; no Bluetooth call, so no main
+        // What this Mac holds, for `overview`; no Bluetooth call, so no main
         // thread.
         "state" => {
             for line in state() {
@@ -564,29 +563,6 @@ fn keep_awake() {
 /// Lights this Mac's display for a moment.
 fn wake_display() {
     spawn_detached(Command::new("caffeinate").args(["-u", "-t", "3"]));
-}
-
-/// Keeps the menu bar icon running: a separate process, like the panel. It
-/// ends when its input does, which is when this agent goes away.
-fn run_menu() {
-    loop {
-        let Ok(program) = std::env::current_exe() else {
-            return;
-        };
-        let child = Command::new(program)
-            .arg("menu")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if let Ok(mut child) = child {
-            // `wait` would close the input, and with it the menu.
-            let input = child.stdin.take();
-            let _ = child.wait();
-            drop(input);
-        }
-        thread::sleep(Duration::from_secs(10));
-    }
 }
 
 /// Starts a helper process and reaps it when it ends.
@@ -1252,7 +1228,7 @@ fn state() -> Vec<String> {
     lines
 }
 
-/// Both Macs' `state` put together for the menu; `theirs` is `None` when the
+/// Both Macs' `state` put together for `overview`; `theirs` is `None` when the
 /// other Mac did not answer. A place is the name of a Mac, `neither` or
 /// `unknown`:
 ///

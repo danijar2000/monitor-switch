@@ -1,9 +1,8 @@
 //! Global hotkeys: one runs `monitor-switch switch`, one `monitor-switch
 //! monitor` (only the monitor moves).
 //!
-//! It is a separate program on purpose: macOS ties the Bluetooth permission
-//! to the exact build of `monitor-switch`, so the hotkey can change without
-//! the agent having to be allowed again. It needs no permission of its own:
+//! It is a separate program, so the hotkeys can change without restarting
+//! the agent. It needs no permission of its own:
 //! Carbon hotkeys work without Accessibility access.
 //!
 //! The combinations are read from `~/.monitor-switch/hotkey`, for example

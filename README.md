@@ -60,10 +60,6 @@ something did.
 **Control+Shift+Enter** moves only the monitor to the other Mac, and back:
 the keyboard and mouse stay where they are.
 
-The icon in the menu bar shows which Mac has the monitor, the keyboard and
-the mouse, and does both switches with a click. It is dimmed while the
-keyboard and mouse are on the other Mac.
-
 ```sh
 ~/bin/monitor-switch status    # what this Mac holds
 ~/bin/monitor-switch overview  # where everything is, on both Macs
