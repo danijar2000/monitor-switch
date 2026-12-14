@@ -650,11 +650,12 @@ fn status(config: &Config, out: &mut Output) -> Result<(), String> {
         let device = bt::Device::with_address(address)?;
         let battery = crate::hid::battery(address).map(|percent| format!(" battery={percent}%")).unwrap_or_default();
         out.line(&format!(
-            "{}  paired={} connected={} usable={}{battery}  {}",
+            "{}  paired={} connected={} usable={}{}{battery}  {}",
             device.address,
             device.is_paired(),
             device.is_connected(),
             device.is_usable(),
+            if crate::hid::is_wired(address) { " cable=true" } else { "" },
             device.name()
         ));
     }
@@ -853,6 +854,15 @@ fn hand_over(config: &Config, out: &mut Output) -> Result<(), String> {
     hud::open(&format!("Switching to {other}"));
     hud::allow_cancel();
     show_devices(&config.devices);
+    // Plugged in by cable, it would pair with this Mac again the moment it
+    // is let go, and the other Mac would wait for it in vain.
+    for (index, address) in config.devices.iter().enumerate() {
+        if crate::hid::is_wired(address) {
+            let label = device_label(address, index);
+            hud::row(address, "", hud::FAIL, "Plugged in by cable");
+            return Err(format!("{label} is plugged into this Mac by cable: unplug it and switch again; nothing changed"));
+        }
+    }
     // Never let go of the keyboard before the other side is known to answer
     // and not to be switching itself.
     peer::call(&config.peer, "ping", client::timeout("ping")).map_err(|failure| {

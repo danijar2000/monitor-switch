@@ -188,8 +188,11 @@ impl Device {
         unsafe { msg!(bool, self.object, "isConnected") }
     }
 
-    fn connect(&self) -> i32 {
-        unsafe { msg!(i32, self.object, "openConnection") }
+    /// Starts connecting and returns at once; follow with `wait_usable`.
+    /// The plain `openConnection` is no use here: when the device refuses,
+    /// it blocks until the radio link times out, about 20 seconds.
+    fn begin_connect(&self) -> i32 {
+        unsafe { msg!(i32, self.object, "openConnection:", connect_target() => Id) }
     }
 
     /// Removes the pairing, which also drops the connection. `remove` is a
@@ -327,6 +330,11 @@ impl Device {
     /// called once, after the first attempt that got no answer, so the user
     /// can be asked to move it.
     ///
+    /// A pairing this Mac already has may be stale: the device keeps one
+    /// host only, so pairing with the other Mac, or plugging it into that Mac
+    /// by cable, voids this one without this Mac noticing. Such a device
+    /// opens a link but does not attach; the pairing is then replaced.
+    ///
     /// Gives up with `CANCELLED` as soon as `cancel` says so.
     pub fn take(&self, timeout: Duration, on_no_answer: &mut dyn FnMut(), cancel: &dyn Fn() -> bool) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
@@ -334,13 +342,14 @@ impl Device {
         let mut last_error = String::from("no time to try");
         let mut asked = false;
         while left() > 0.0 {
-            if self.is_paired() && self.is_usable() {
+            if (self.is_paired() && self.is_usable()) || crate::hid::is_wired(&self.address) {
                 return Ok(());
             }
             if cancel() {
                 return Err(CANCELLED.into());
             }
-            if !self.is_paired() {
+            let already_paired = self.is_paired();
+            if !already_paired {
                 let result = self.pair_once(left().min(PAIR_ATTEMPT), cancel);
                 if result != 0 {
                     last_error = format!("pairing failed ({})", io_return(result));
@@ -366,12 +375,16 @@ impl Device {
             if self.is_paired() && left() > 0.0 && !cancel() {
                 let mut result = 0;
                 for _ in 0..3 {
-                    result = self.connect();
-                    if self.wait_usable(left().min(4.0), cancel) {
+                    result = self.begin_connect();
+                    if self.wait_usable(left().min(5.0), cancel) {
                         return Ok(());
                     }
                     if cancel() {
                         return Err(CANCELLED.into());
+                    }
+                    if already_paired && self.is_connected() {
+                        eprintln!("{}: answers, but refuses the pairing this Mac has; pairing again", self.address);
+                        break;
                     }
                 }
                 last_error = format!(
@@ -456,6 +469,39 @@ extern "C" fn pairing_connecting(_this: Id, _cmd: Sel, _sender: Id) {
 
 extern "C" fn pairing_connected(_this: Id, _cmd: Sel, _sender: Id) {
     eprintln!("pairing: keys agreed");
+}
+
+/// How `openConnection:` ended. Only logged: whether the device attached is
+/// what counts, and `wait_usable` sees that.
+extern "C" fn connection_complete(_this: Id, _cmd: Sel, _device: Id, status: i32) {
+    if status != 0 {
+        eprintln!("connecting: {}", io_return(status));
+    }
+}
+
+/// The object told about finished connections. It lives as long as the
+/// program, so a late answer always finds it.
+fn connect_target() -> Id {
+    static TARGET: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    let existing = TARGET.load(Ordering::SeqCst);
+    if !existing.is_null() {
+        return existing;
+    }
+    unsafe {
+        let name = CString::new("MonitorSwitchConnectTarget").unwrap();
+        let new_class = objc_allocateClassPair(class("NSObject"), name.as_ptr(), 0);
+        let types = CString::new("v@:@i").unwrap();
+        class_addMethod(
+            new_class,
+            sel("connectionComplete:status:"),
+            connection_complete as *const c_void,
+            types.as_ptr(),
+        );
+        objc_registerClassPair(new_class);
+        let target = msg!(Id, msg!(Id, new_class, "alloc"), "init");
+        TARGET.store(target, Ordering::SeqCst);
+        target
+    }
 }
 
 fn pair_delegate_class() -> Id {

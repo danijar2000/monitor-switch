@@ -84,6 +84,8 @@ launchctl kickstart -k gui/$(id -u)/local.monitor-switch-hotkey
   `monitor-switch setup` on both and choose **Pair with the other Mac again**.
 - **The mouse stays on the old Mac:** press the hotkey again. If it is on
   neither Mac, connect it by cable for ten seconds.
+- **A keyboard or mouse that is charging:** one plugged into a Mac stays with
+  that Mac. Unplug it before switching, or charge it from a wall charger.
 
 ## How it works
 

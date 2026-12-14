@@ -70,6 +70,25 @@ pub fn number_property(entry: u32, key: &str) -> Option<i64> {
     }
 }
 
+/// Whether the string property `key` of a registry entry equals `value`,
+/// ignoring case.
+pub fn string_property_is(entry: u32, key: &str, value: &str) -> bool {
+    property_is(entry, &CfString::new(key), &CfString::new(value))
+}
+
+fn property_is(entry: u32, key: &CfString, value: &CfString) -> bool {
+    unsafe {
+        let property = IORegistryEntryCreateCFProperty(entry, key.0, std::ptr::null(), 0);
+        if property.is_null() {
+            return false;
+        }
+        let matches = CFGetTypeID(property) == CFStringGetTypeID()
+            && CFStringCompare(property, value.0, K_CF_COMPARE_CASE_INSENSITIVE) == 0;
+        CFRelease(property);
+        matches
+    }
+}
+
 /// Calls `visit` with every registry entry of `class` whose string property
 /// `key` equals `value` (ignoring case) until `visit` returns true. The entry
 /// is only valid during the call. Returns whether `visit` returned true.
@@ -89,16 +108,8 @@ pub fn find_service(class: &str, key: &str, value: &str, mut visit: impl FnMut(u
             if entry == 0 {
                 break;
             }
-            if !done {
-                let property = IORegistryEntryCreateCFProperty(entry, key.0, std::ptr::null(), 0);
-                if !property.is_null() {
-                    let matches = CFGetTypeID(property) == CFStringGetTypeID()
-                        && CFStringCompare(property, value.0, K_CF_COMPARE_CASE_INSENSITIVE) == 0;
-                    CFRelease(property);
-                    if matches {
-                        done = visit(entry);
-                    }
-                }
+            if !done && property_is(entry, &key, &value) {
+                done = visit(entry);
             }
             IOObjectRelease(entry);
         }
